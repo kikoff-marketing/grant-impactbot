@@ -21,8 +21,6 @@ Setup:
    - SLACK_BOT_TOKEN       (xoxb-... token with chat:write and files:write scopes)
    - SLACK_CHANNEL_ID      (channel ID to post to)
    - GRANT_CAMPAIGN_ID     (Impact campaign ID for Grant)
-   - GRANT_IOS_ACTION_TRACKER_ID     (Action Tracker ID for Accept offer iOS)
-   - GRANT_ANDROID_ACTION_TRACKER_ID (Action Tracker ID for Accept offer Android)
 
 2. Schedule with cron (every Monday at 9am):
    0 9 * * 1 python3 /path/to/grant_slack_reporter.py
@@ -50,9 +48,11 @@ AUTH_TOKEN = os.getenv("IMPACT_AUTH_TOKEN")
 SLACK_BOT_TOKEN = os.getenv("SLACK_BOT_TOKEN")
 SLACK_CHANNEL_ID = os.getenv("SLACK_CHANNEL_ID")
 CAMPAIGN_ID = os.getenv("GRANT_CAMPAIGN_ID")
-IOS_ACTION_TRACKER_ID = os.getenv("GRANT_IOS_ACTION_TRACKER_ID")
-ANDROID_ACTION_TRACKER_ID = os.getenv("GRANT_ANDROID_ACTION_TRACKER_ID")
 BASE_URL = f"https://api.impact.com/Advertisers/{ACCOUNT_SID}"
+
+# Action type name matching (case-insensitive substring match)
+IOS_ACTION_NAME = "accept offer (ios"
+ANDROID_ACTION_NAME = "accept offer (android"
 
 
 def validate_config():
@@ -67,10 +67,6 @@ def validate_config():
         missing.append("SLACK_CHANNEL_ID")
     if not CAMPAIGN_ID:
         missing.append("GRANT_CAMPAIGN_ID")
-    if not IOS_ACTION_TRACKER_ID:
-        missing.append("GRANT_IOS_ACTION_TRACKER_ID")
-    if not ANDROID_ACTION_TRACKER_ID:
-        missing.append("GRANT_ANDROID_ACTION_TRACKER_ID")
     if missing:
         raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
 
@@ -139,8 +135,8 @@ def should_run_mtd_analysis() -> bool:
     return datetime.now().day >= 7
 
 
-def fetch_actions(start_date: str, end_date: str, action_tracker_id: str) -> list:
-    """Fetch all actions for a specific action tracker within a date range."""
+def fetch_actions(start_date: str, end_date: str) -> list:
+    """Fetch all actions for the Grant campaign within a date range."""
     actions = []
     page = 1
     page_size = 2000
@@ -148,7 +144,6 @@ def fetch_actions(start_date: str, end_date: str, action_tracker_id: str) -> lis
     while True:
         params = {
             "CampaignId": CAMPAIGN_ID,
-            "ActionTrackerId": action_tracker_id,
             "ActionDateStart": f"{start_date}T00:00:00Z",
             "ActionDateEnd": f"{end_date}T23:59:59Z",
             "PageSize": page_size,
@@ -179,15 +174,58 @@ def fetch_actions(start_date: str, end_date: str, action_tracker_id: str) -> lis
     return actions
 
 
-def fetch_all_actions(start_date: str, end_date: str) -> tuple:
-    """Fetch both iOS and Android Accept Offer actions. Returns (ios_actions, android_actions)."""
-    print(f"   📱 Fetching iOS Accept Offer actions...")
-    ios_actions = fetch_actions(start_date, end_date, IOS_ACTION_TRACKER_ID)
-    print(f"      Found {len(ios_actions)} iOS actions")
+def classify_action(action: dict) -> str:
+    """
+    Classify an action as 'ios', 'android', or 'other' based on the action type name.
+    Checks ActionTrackerName, EventType, and EventTypeId fields.
+    """
+    name = (
+        action.get("ActionTrackerName", "") or
+        action.get("EventType", "") or
+        action.get("EventTypeName", "") or
+        ""
+    ).lower()
 
-    print(f"   🤖 Fetching Android Accept Offer actions...")
-    android_actions = fetch_actions(start_date, end_date, ANDROID_ACTION_TRACKER_ID)
-    print(f"      Found {len(android_actions)} Android actions")
+    if IOS_ACTION_NAME in name:
+        return "ios"
+    elif ANDROID_ACTION_NAME in name:
+        return "android"
+    return "other"
+
+
+def fetch_all_actions(start_date: str, end_date: str) -> tuple:
+    """
+    Fetch all actions for the Grant campaign and split into iOS and Android.
+    Returns (ios_actions, android_actions).
+    """
+    print(f"   📥 Fetching all Grant actions...")
+    all_actions = fetch_actions(start_date, end_date)
+    print(f"      Found {len(all_actions)} total actions")
+
+    # Log the first action's fields for debugging on first run
+    if all_actions:
+        sample = all_actions[0]
+        type_fields = {k: v for k, v in sample.items()
+                       if any(t in k.lower() for t in ["type", "tracker", "event", "name"])}
+        print(f"      📋 Action type fields: {type_fields}")
+
+    ios_actions = []
+    android_actions = []
+    other_actions = []
+
+    for action in all_actions:
+        category = classify_action(action)
+        if category == "ios":
+            ios_actions.append(action)
+        elif category == "android":
+            android_actions.append(action)
+        else:
+            other_actions.append(action)
+
+    print(f"      📱 iOS Accept Offer: {len(ios_actions)}")
+    print(f"      🤖 Android Accept Offer: {len(android_actions)}")
+    if other_actions:
+        print(f"      📋 Other action types: {len(other_actions)}")
 
     return ios_actions, android_actions
 

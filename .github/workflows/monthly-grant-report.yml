@@ -31,6 +31,4 @@ jobs:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
           GRANT_CAMPAIGN_ID: ${{ secrets.GRANT_CAMPAIGN_ID }}
-          GRANT_IOS_ACTION_TRACKER_ID: ${{ secrets.GRANT_IOS_ACTION_TRACKER_ID }}
-          GRANT_ANDROID_ACTION_TRACKER_ID: ${{ secrets.GRANT_ANDROID_ACTION_TRACKER_ID }}
         run: python grant_slack_reporter.py monthly
