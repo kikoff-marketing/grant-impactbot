@@ -58,7 +58,7 @@ BASE_URL = f"https://api.impact.com/Advertisers/{ACCOUNT_SID}"
 # Override these via env vars if the names differ in your account:
 IOS_TRACKER_NAME = os.getenv("GRANT_IOS_TRACKER_NAME", "ios")  # substring match in ActionTrackerName
 ANDROID_TRACKER_NAME = os.getenv("GRANT_ANDROID_TRACKER_NAME", "android")  # substring match
-ACCEPT_OFFER_EVENT_CODE = os.getenv("GRANT_ACCEPT_OFFER_EVENT_CODE", "")  # set after discovering codes
+ACCEPT_OFFER_EVENT_CODE = os.getenv("GRANT_ACCEPT_OFFER_EVENT_CODE", "acceptoffer")
 
 
 def validate_config():
