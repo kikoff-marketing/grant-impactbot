@@ -50,9 +50,15 @@ SLACK_CHANNEL_ID = os.getenv("SLACK_CHANNEL_ID")
 CAMPAIGN_ID = os.getenv("GRANT_CAMPAIGN_ID")
 BASE_URL = f"https://api.impact.com/Advertisers/{ACCOUNT_SID}"
 
-# Action type name matching (case-insensitive substring match)
-IOS_ACTION_NAME = "accept offer (ios"
-ANDROID_ACTION_NAME = "accept offer (android"
+# Action classification config
+# The Impact API returns ActionTrackerName (e.g., "iOS App", "Android App")
+# and EventCode (e.g., "AcceptOffer", "AddDebitCard") as SEPARATE fields.
+# We match on both to identify the Accept Offer events per platform.
+#
+# Override these via env vars if the names differ in your account:
+IOS_TRACKER_NAME = os.getenv("GRANT_IOS_TRACKER_NAME", "ios")  # substring match in ActionTrackerName
+ANDROID_TRACKER_NAME = os.getenv("GRANT_ANDROID_TRACKER_NAME", "android")  # substring match
+ACCEPT_OFFER_EVENT_CODE = os.getenv("GRANT_ACCEPT_OFFER_EVENT_CODE", "")  # set after discovering codes
 
 
 def validate_config():
@@ -174,58 +180,75 @@ def fetch_actions(start_date: str, end_date: str) -> list:
     return actions
 
 
-def classify_action(action: dict) -> str:
+def classify_action(action: dict) -> tuple:
     """
-    Classify an action as 'ios', 'android', or 'other' based on the action type name.
-    Checks ActionTrackerName, EventType, and EventTypeId fields.
+    Classify an action by platform ('ios', 'android', 'unknown') and event code.
+    Returns (platform, event_code).
     """
-    name = (
-        action.get("ActionTrackerName", "") or
-        action.get("EventType", "") or
-        action.get("EventTypeName", "") or
-        ""
-    ).lower()
+    tracker_name = (action.get("ActionTrackerName", "") or "").lower()
+    event_code = (action.get("EventCode", "") or action.get("EventType", "") or "").lower()
 
-    if IOS_ACTION_NAME in name:
-        return "ios"
-    elif ANDROID_ACTION_NAME in name:
-        return "android"
-    return "other"
+    if IOS_TRACKER_NAME.lower() in tracker_name:
+        platform = "ios"
+    elif ANDROID_TRACKER_NAME.lower() in tracker_name:
+        platform = "android"
+    else:
+        platform = "unknown"
+
+    return platform, event_code
 
 
 def fetch_all_actions(start_date: str, end_date: str) -> tuple:
     """
-    Fetch all actions for the Grant campaign and split into iOS and Android.
+    Fetch all actions for the Grant campaign and split into iOS and Android Accept Offer.
     Returns (ios_actions, android_actions).
     """
     print(f"   📥 Fetching all Grant actions...")
     all_actions = fetch_actions(start_date, end_date)
     print(f"      Found {len(all_actions)} total actions")
 
-    # Log the first action's fields for debugging on first run
+    # Log the first action's fields for debugging
     if all_actions:
         sample = all_actions[0]
         type_fields = {k: v for k, v in sample.items()
-                       if any(t in k.lower() for t in ["type", "tracker", "event", "name"])}
+                       if any(t in k.lower() for t in ["type", "tracker", "event", "name", "code"])}
         print(f"      📋 Action type fields: {type_fields}")
+
+    # Discover all unique (platform, event_code) combinations
+    combo_counts = {}
+    for action in all_actions:
+        platform, event_code = classify_action(action)
+        key = (platform, event_code)
+        combo_counts[key] = combo_counts.get(key, 0) + 1
+
+    print(f"      📋 All action types found:")
+    for (platform, event_code), count in sorted(combo_counts.items(), key=lambda x: -x[1]):
+        print(f"         {platform} / {event_code}: {count}")
+
+    # Filter to Accept Offer events only
+    accept_code = ACCEPT_OFFER_EVENT_CODE.lower().strip()
 
     ios_actions = []
     android_actions = []
-    other_actions = []
 
     for action in all_actions:
-        category = classify_action(action)
-        if category == "ios":
+        platform, event_code = classify_action(action)
+
+        # If ACCEPT_OFFER_EVENT_CODE is set, filter by it
+        # If not set, include ALL actions for each platform (user can refine later)
+        if accept_code and accept_code not in event_code:
+            continue
+
+        if platform == "ios":
             ios_actions.append(action)
-        elif category == "android":
+        elif platform == "android":
             android_actions.append(action)
-        else:
-            other_actions.append(action)
 
     print(f"      📱 iOS Accept Offer: {len(ios_actions)}")
     print(f"      🤖 Android Accept Offer: {len(android_actions)}")
-    if other_actions:
-        print(f"      📋 Other action types: {len(other_actions)}")
+    if not accept_code:
+        print(f"      ⚠️  GRANT_ACCEPT_OFFER_EVENT_CODE not set — including ALL events per platform.")
+        print(f"         Set this env var to the correct event code from the list above to filter.")
 
     return ios_actions, android_actions
 
@@ -265,6 +288,7 @@ def fetch_media_partner_stats(start_date: str, end_date: str) -> Dict[str, Dict]
             return {}
 
         print(f"   ⏳ Job queued, polling for completion...")
+        job_status = "UNKNOWN"
 
         for attempt in range(60):
             status_response = requests.get(
