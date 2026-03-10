@@ -287,18 +287,23 @@ def fetch_media_partner_stats(start_date: str, end_date: str) -> Dict[str, Dict]
             print(f"   ⚠️  No QueuedUri returned. Response: {data}")
             return {}
 
-        print(f"   ⏳ Job queued, polling for completion...")
+        poll_url = f"https://api.impact.com{queued_uri}"
+        print(f"   ⏳ Job queued, polling: {poll_url}")
         job_status = "UNKNOWN"
 
         for attempt in range(60):
             status_response = requests.get(
-                f"https://api.impact.com{queued_uri}",
+                poll_url,
                 auth=get_auth(),
                 headers={"Accept": "application/json"}
             )
 
             if status_response.status_code != 200:
-                print(f"   ⚠️  Poll attempt {attempt + 1}/60 failed: {status_response.status_code}")
+                if attempt == 0:
+                    # Log full detail on first failure to help debug
+                    print(f"   ⚠️  Poll failed: {status_response.status_code} - {status_response.text[:300]}")
+                else:
+                    print(f"   ⚠️  Poll attempt {attempt + 1}/60 failed: {status_response.status_code}")
                 time.sleep(3)
                 continue
 
