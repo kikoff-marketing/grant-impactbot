@@ -213,6 +213,12 @@ def fetch_all_actions(start_date: str, end_date: str) -> tuple:
         type_fields = {k: v for k, v in sample.items()
                        if any(t in k.lower() for t in ["type", "tracker", "event", "name", "code"])}
         print(f"      📋 Action type fields: {type_fields}")
+        # Log cost/payout fields
+        cost_fields = {k: v for k, v in sample.items()
+                       if any(t in k.lower() for t in ["payout", "cost", "amount", "price", "revenue", "commission"])}
+        print(f"      💰 Cost fields: {cost_fields}")
+        # Log ALL field names for full visibility
+        print(f"      📋 All fields: {list(sample.keys())}")
 
     # Discover all unique (platform, event_code) combinations
     combo_counts = {}
@@ -394,15 +400,34 @@ def fetch_media_partner_stats(start_date: str, end_date: str) -> Dict[str, Dict]
 # DATA PROCESSING
 # =============================================================================
 
-def count_actions_by_partner(actions: list) -> Dict[str, int]:
-    """Count non-reversed actions by partner."""
-    counts = {}
+def count_actions_by_partner(actions: list) -> Dict[str, dict]:
+    """
+    Count non-reversed actions by partner AND extract cost/payout per partner.
+    Returns {partner: {"count": N, "cost": $, "revenue": $}}.
+    """
+    partner_data = {}
     for action in actions:
         partner = action.get("MediaPartnerName", "Unknown")
         status = (action.get("State", "") or "").lower()
-        if status not in ["reversed", "rejected"]:
-            counts[partner] = counts.get(partner, 0) + 1
-    return counts
+        if status in ["reversed", "rejected"]:
+            continue
+
+        if partner not in partner_data:
+            partner_data[partner] = {"count": 0, "cost": 0.0, "revenue": 0.0}
+
+        partner_data[partner]["count"] += 1
+
+        # Extract cost/payout from the action
+        # Impact API typically uses Payout (advertiser cost) and Amount (sale amount)
+        payout = action.get("Payout") or action.get("IntendedPayout") or action.get("ActionCost") or 0
+        amount = action.get("Amount") or action.get("Revenue") or 0
+        try:
+            partner_data[partner]["cost"] += float(payout)
+            partner_data[partner]["revenue"] += float(amount)
+        except (ValueError, TypeError):
+            pass
+
+    return partner_data
 
 
 def process_metrics(
@@ -413,8 +438,8 @@ def process_metrics(
     """
     Process raw data into Grant metrics.
 
-    - iOS/Android action counts come from Actions API
-    - Clicks and Cost come from Performance by Partner report
+    - iOS/Android action counts AND cost come from Actions API
+    - Clicks come from Performance by Partner report (if available)
     - Total Actions, Total CPA, Total CVR are calculated
     """
     ios_by_partner = count_actions_by_partner(ios_actions)
@@ -430,12 +455,20 @@ def process_metrics(
     total_revenue = 0
 
     for partner in all_partners:
-        ios_count = ios_by_partner.get(partner, 0)
-        android_count = android_by_partner.get(partner, 0)
+        ios_data = ios_by_partner.get(partner, {"count": 0, "cost": 0, "revenue": 0})
+        android_data = android_by_partner.get(partner, {"count": 0, "cost": 0, "revenue": 0})
+        ios_count = ios_data["count"]
+        android_count = android_data["count"]
+
+        # Cost from Actions API (sum of iOS + Android payouts for this partner)
+        action_cost = ios_data["cost"] + android_data["cost"]
+        action_revenue = ios_data["revenue"] + android_data["revenue"]
+
+        # Clicks from ReportExport (if available), cost falls back to actions
         stats = partner_stats.get(partner, {})
         clicks = stats.get("clicks", 0)
-        cost = stats.get("cost", 0)
-        revenue = stats.get("revenue", 0)
+        cost = action_cost if action_cost > 0 else stats.get("cost", 0)
+        revenue = action_revenue if action_revenue > 0 else stats.get("revenue", 0)
         actions_all = stats.get("actions_all", 0)
 
         partner_total_actions = ios_count + android_count
@@ -633,11 +666,11 @@ def identify_partners_for_outreach(
 ) -> list:
     """Identify top 20 partners (by prev month volume) with >25% MTD decline."""
     def combined_counts(ios_actions, android_actions):
-        ios_counts = count_actions_by_partner(ios_actions)
-        android_counts = count_actions_by_partner(android_actions)
+        ios_data = count_actions_by_partner(ios_actions)
+        android_data = count_actions_by_partner(android_actions)
         combined = {}
-        for p in set(ios_counts.keys()) | set(android_counts.keys()):
-            combined[p] = ios_counts.get(p, 0) + android_counts.get(p, 0)
+        for p in set(ios_data.keys()) | set(android_data.keys()):
+            combined[p] = ios_data.get(p, {}).get("count", 0) + android_data.get(p, {}).get("count", 0)
         return combined
 
     current_counts = combined_counts(current_ios, current_android)
