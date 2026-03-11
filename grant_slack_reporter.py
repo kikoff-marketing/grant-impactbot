@@ -1188,7 +1188,7 @@ def build_slack_message(
 def send_to_slack(message: Dict, excel_path: str = None) -> bool:
     """
     Send message to Slack via Bot API, then upload Excel file as a reply in the thread.
-    Uses chat.postMessage + files.uploadV2.
+    Uses chat.postMessage + files.getUploadURLExternal/completeUploadExternal (v2 flow).
     """
     if not SLACK_BOT_TOKEN:
         print("⚠️  Slack bot token not configured. Message preview:")
@@ -1225,35 +1225,61 @@ def send_to_slack(message: Dict, excel_path: str = None) -> bool:
     thread_ts = resp_data.get("ts")
     print(f"✅ Message sent to Slack successfully! (ts={thread_ts})")
 
-    # Upload Excel file as a thread reply
+    # Upload Excel file as a thread reply (using files.uploadV2 flow)
     if excel_path and thread_ts:
         print("📎 Uploading Excel file to thread...")
         upload_headers = {
             "Authorization": f"Bearer {SLACK_BOT_TOKEN}",
         }
+        filename = os.path.basename(excel_path)
+        file_size = os.path.getsize(excel_path)
 
-        with open(excel_path, "rb") as f:
-            upload_response = requests.post(
-                "https://slack.com/api/files.upload",
-                headers=upload_headers,
-                data={
-                    "channels": SLACK_CHANNEL_ID,
-                    "thread_ts": thread_ts,
-                    "title": os.path.basename(excel_path),
-                    "initial_comment": "📊 Full partner breakdown attached",
-                    "filetype": "xlsx",
-                },
-                files={"file": (os.path.basename(excel_path), f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
-            )
+        # Step 1: Get an upload URL from Slack
+        url_resp = requests.get(
+            "https://slack.com/api/files.getUploadURLExternal",
+            headers=upload_headers,
+            params={
+                "filename": filename,
+                "length": file_size,
+            },
+        )
+        url_data = url_resp.json()
 
-        if upload_response.status_code == 200:
-            upload_data = upload_response.json()
-            if upload_data.get("ok"):
-                print("✅ Excel file uploaded to thread!")
-            else:
-                print(f"⚠️  Excel upload failed: {upload_data.get('error')}")
+        if not url_data.get("ok"):
+            print(f"⚠️  Failed to get upload URL: {url_data.get('error')}")
         else:
-            print(f"⚠️  Excel upload HTTP error: {upload_response.status_code}")
+            upload_url = url_data["upload_url"]
+            file_id = url_data["file_id"]
+
+            # Step 2: Upload the file to the presigned URL
+            with open(excel_path, "rb") as f:
+                put_resp = requests.post(
+                    upload_url,
+                    files={"file": (filename, f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                )
+
+            if put_resp.status_code != 200:
+                print(f"⚠️  File upload HTTP error: {put_resp.status_code}")
+            else:
+                # Step 3: Complete the upload and share in the thread
+                complete_resp = requests.post(
+                    "https://slack.com/api/files.completeUploadExternal",
+                    headers={
+                        "Authorization": f"Bearer {SLACK_BOT_TOKEN}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "files": [{"id": file_id, "title": filename}],
+                        "channel_id": SLACK_CHANNEL_ID,
+                        "thread_ts": thread_ts,
+                        "initial_comment": "📊 Full partner breakdown attached",
+                    },
+                )
+                complete_data = complete_resp.json()
+                if complete_data.get("ok"):
+                    print("✅ Excel file uploaded to thread!")
+                else:
+                    print(f"⚠️  Excel upload completion failed: {complete_data.get('error')}")
 
     return True
 
