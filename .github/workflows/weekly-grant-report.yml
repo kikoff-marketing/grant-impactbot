@@ -2,9 +2,9 @@ name: Weekly Grant Report
 
 on:
   schedule:
-    # Runs every Monday at 8:00 AM Pacific Time
-    # GitHub uses UTC: 8am PT = 4pm UTC (PST) or 3pm UTC (PDT)
-    - cron: '0 16 * * 1'
+    # Runs every Monday at 9:00 AM Pacific Time
+    # GitHub uses UTC: 9am PT = 5pm UTC (PST) or 4pm UTC (PDT)
+    - cron: '0 17 * * 1'
 
   workflow_dispatch:
 
