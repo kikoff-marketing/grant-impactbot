@@ -396,6 +396,250 @@ def fetch_media_partner_stats(start_date: str, end_date: str) -> Dict[str, Dict]
     return {}
 
 
+def fetch_daily_click_stats(start_date: str, end_date: str) -> Dict[str, Dict]:
+    """
+    Fetch daily clicks/cost via the Performance by Day report.
+    Returns {date_str: {"clicks": N, "cost": $, "revenue": $}}.
+    """
+    daily_stats = {}
+    report_id = "att_adv_performance_by_day"
+
+    params = {
+        "START_DATE": start_date,
+        "END_DATE": end_date,
+        "SUBAID": CAMPAIGN_ID,
+    }
+
+    try:
+        print(f"   🔍 Fetching daily clicks/cost via Performance by Day report...")
+        response = requests.get(
+            f"{BASE_URL}/ReportExport/{report_id}",
+            auth=get_auth(),
+            params=params,
+            headers={"Accept": "application/json"}
+        )
+
+        if response.status_code != 200:
+            print(f"   ⚠️  Daily ReportExport failed: {response.status_code} - {response.text[:200]}")
+            return {}
+
+        data = response.json()
+        queued_uri = data.get("QueuedUri")
+
+        if not queued_uri:
+            print(f"   ⚠️  No QueuedUri returned for daily report. Response: {data}")
+            return {}
+
+        poll_url = f"https://api.impact.com{queued_uri}"
+        print(f"   ⏳ Daily report job queued, polling: {poll_url}")
+
+        for attempt in range(60):
+            status_response = requests.get(
+                poll_url,
+                auth=get_auth(),
+                headers={"Accept": "application/json"}
+            )
+
+            if status_response.status_code != 200:
+                if attempt == 0:
+                    print(f"   ⚠️  Poll failed: {status_response.status_code} - {status_response.text[:300]}")
+                time.sleep(3)
+                continue
+
+            job_data = status_response.json()
+            job_status = job_data.get("Status", "").upper()
+
+            if attempt % 5 == 0:
+                print(f"   ⏳ Daily report attempt {attempt + 1}/60 - Status: {job_status}")
+
+            if job_status == "COMPLETED":
+                result_uri = job_data.get("ResultUri")
+                if result_uri:
+                    dl_response = requests.get(
+                        f"https://api.impact.com{result_uri}",
+                        auth=get_auth(),
+                        headers={"Accept": "application/json"}
+                    )
+
+                    if dl_response.status_code == 200:
+                        content_type = dl_response.headers.get("Content-Type", "")
+                        if "json" in content_type:
+                            records = dl_response.json().get("Records", [])
+                        else:
+                            reader = csv.DictReader(io.StringIO(dl_response.text))
+                            records = list(reader)
+
+                        if records:
+                            print(f"   📋 Daily report fields: {list(records[0].keys())}")
+                            for record in records:
+                                # Try common date field names
+                                date_val = (
+                                    record.get("Date") or
+                                    record.get("ActionDate") or
+                                    record.get("date") or
+                                    record.get("Day") or
+                                    ""
+                                )
+                                if not date_val:
+                                    continue
+
+                                # Normalize date to YYYY-MM-DD
+                                try:
+                                    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y-%m-%dT%H:%M:%SZ"):
+                                        try:
+                                            parsed = datetime.strptime(date_val[:10], fmt)
+                                            date_key = parsed.strftime("%Y-%m-%d")
+                                            break
+                                        except ValueError:
+                                            continue
+                                    else:
+                                        date_key = date_val[:10]
+                                except Exception:
+                                    date_key = date_val[:10]
+
+                                clicks = record.get("Clicks") or record.get("clicks") or 0
+                                cost = record.get("TotalCost") or record.get("ActionCost") or record.get("Cost") or 0
+                                revenue = record.get("Revenue") or record.get("revenue") or 0
+
+                                try:
+                                    daily_stats[date_key] = {
+                                        "clicks": int(float(clicks)) if clicks and str(clicks).strip() else 0,
+                                        "cost": float(cost) if cost and str(cost).strip() else 0,
+                                        "revenue": float(revenue) if revenue and str(revenue).strip() else 0,
+                                    }
+                                except (ValueError, TypeError):
+                                    pass
+
+                            print(f"   ✅ Daily stats for {len(daily_stats)} days")
+                        else:
+                            print(f"   ⚠️  No records in daily report")
+                    else:
+                        print(f"   ⚠️  Daily report download failed: {dl_response.status_code}")
+                break
+
+            elif job_status in ["FAILED", "CANCELLED", "ERROR"]:
+                print(f"   ❌ Daily report job failed: {job_data.get('StatusMessage')}")
+                break
+
+            time.sleep(3)
+        else:
+            print(f"   ⚠️  Daily report job timed out")
+
+    except Exception as e:
+        print(f"   ⚠️  Error fetching daily click stats: {e}")
+        import traceback
+        traceback.print_exc()
+
+    return daily_stats
+
+
+def aggregate_actions_by_day(ios_actions: list, android_actions: list) -> Dict[str, Dict]:
+    """
+    Group iOS/Android Accept Offer actions by date.
+    Returns {date_str: {"ios": count, "android": count, "cost": $, "revenue": $}}.
+    """
+    daily = {}
+
+    for action in ios_actions:
+        status = (action.get("State", "") or "").lower()
+        if status in ["reversed", "rejected"]:
+            continue
+        action_date = action.get("ActionDate", "") or action.get("EventDate", "") or ""
+        if not action_date:
+            continue
+        date_key = action_date[:10]  # YYYY-MM-DD
+        if date_key not in daily:
+            daily[date_key] = {"ios": 0, "android": 0, "cost": 0.0, "revenue": 0.0}
+        daily[date_key]["ios"] += 1
+        payout = action.get("Payout") or action.get("IntendedPayout") or action.get("ActionCost") or 0
+        amount = action.get("Amount") or action.get("Revenue") or 0
+        try:
+            daily[date_key]["cost"] += float(payout)
+            daily[date_key]["revenue"] += float(amount)
+        except (ValueError, TypeError):
+            pass
+
+    for action in android_actions:
+        status = (action.get("State", "") or "").lower()
+        if status in ["reversed", "rejected"]:
+            continue
+        action_date = action.get("ActionDate", "") or action.get("EventDate", "") or ""
+        if not action_date:
+            continue
+        date_key = action_date[:10]
+        if date_key not in daily:
+            daily[date_key] = {"ios": 0, "android": 0, "cost": 0.0, "revenue": 0.0}
+        daily[date_key]["android"] += 1
+        payout = action.get("Payout") or action.get("IntendedPayout") or action.get("ActionCost") or 0
+        amount = action.get("Amount") or action.get("Revenue") or 0
+        try:
+            daily[date_key]["cost"] += float(payout)
+            daily[date_key]["revenue"] += float(amount)
+        except (ValueError, TypeError):
+            pass
+
+    return daily
+
+
+def build_daily_data(
+    ios_actions: list,
+    android_actions: list,
+    daily_click_stats: Dict[str, Dict],
+    start_date: str,
+    end_date: str,
+) -> list:
+    """
+    Build daily performance rows combining action counts and click stats.
+    Returns list of dicts sorted by date, matching the sample spreadsheet columns:
+    Date, Clicks, iOS Actions, Android Actions, Revenue, Action Cost, Total Cost,
+    CPC, Total Actions, Total CPA, Total CVR.
+    """
+    daily_actions = aggregate_actions_by_day(ios_actions, android_actions)
+
+    # Build rows for each day in the range
+    start = datetime.strptime(start_date, "%Y-%m-%d")
+    end = datetime.strptime(end_date, "%Y-%m-%d")
+    rows = []
+
+    current = start
+    while current <= end:
+        date_key = current.strftime("%Y-%m-%d")
+        actions_data = daily_actions.get(date_key, {"ios": 0, "android": 0, "cost": 0.0, "revenue": 0.0})
+        click_data = daily_click_stats.get(date_key, {"clicks": 0, "cost": 0, "revenue": 0})
+
+        ios_count = actions_data["ios"]
+        android_count = actions_data["android"]
+        total_actions = ios_count + android_count
+        # Use action-level cost if available, fall back to report cost
+        action_cost = actions_data["cost"] if actions_data["cost"] > 0 else click_data.get("cost", 0)
+        revenue = actions_data["revenue"] if actions_data["revenue"] > 0 else click_data.get("revenue", 0)
+        clicks = click_data.get("clicks", 0)
+
+        total_cost = action_cost
+        cpc = total_cost / clicks if clicks > 0 else 0
+        total_cpa = total_cost / total_actions if total_actions > 0 else 0
+        total_cvr = total_actions / clicks if clicks > 0 else 0
+
+        rows.append({
+            "date": current,
+            "date_str": current.strftime("%b %-d, %Y"),
+            "clicks": clicks,
+            "ios_actions": ios_count,
+            "android_actions": android_count,
+            "revenue": revenue,
+            "action_cost": action_cost,
+            "total_cost": total_cost,
+            "cpc": cpc,
+            "total_actions": total_actions,
+            "total_cpa": total_cpa,
+            "total_cvr": total_cvr,
+        })
+
+        current += timedelta(days=1)
+
+    return rows
+
+
 # =============================================================================
 # DATA PROCESSING
 # =============================================================================
@@ -707,13 +951,16 @@ def identify_partners_for_outreach(
 # EXCEL GENERATION
 # =============================================================================
 
-def generate_excel(metrics: Dict, date_range: tuple, prev_metrics: Dict = None) -> str:
+def generate_excel(metrics: Dict, date_range: tuple, prev_metrics: Dict = None, daily_data: list = None) -> str:
     """
-    Generate an Excel file with per-partner Grant data.
+    Generate an Excel file with per-partner Grant data and optional daily performance tab.
     Returns the path to the temporary Excel file.
     """
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side, numbers
+    from openpyxl.chart import LineChart, Reference
+    from openpyxl.chart.label import DataLabelList
+    from openpyxl.utils import get_column_letter
 
     wb = Workbook()
     ws = wb.active
@@ -875,6 +1122,119 @@ def generate_excel(metrics: Dict, date_range: tuple, prev_metrics: Dict = None) 
 
         for col_idx in range(1, 5):
             ws_summary.column_dimensions[ws_summary.cell(row=1, column=col_idx).column_letter].width = 30
+
+    # --- Daily Performance tab ---
+    if daily_data:
+        ws_daily = wb.create_sheet("Daily Performance")
+
+        # Section labels row (row 1): "Pulled from Impact" and "Individually Calculated"
+        impact_label_cell = ws_daily.cell(row=1, column=1, value="Pulled from Impact")
+        impact_label_cell.font = Font(bold=True)
+        calc_label_cell = ws_daily.cell(row=1, column=9, value="Individually Calculated")
+        calc_label_cell.font = Font(bold=True)
+
+        # Column headers (row 2)
+        daily_headers = [
+            "Date", "Clicks",
+            "Actions - Accept Offer (iOS App)",
+            "Actions - Accept Offer (Android App)",
+            "Revenue", "Action Cost", "Total Cost", "CPC",
+            "Total Actions", "Total CPA", "Total CVR",
+        ]
+        for col_idx, header in enumerate(daily_headers, 1):
+            cell = ws_daily.cell(row=2, column=col_idx, value=header)
+            cell.font = header_font
+            cell.alignment = header_alignment
+            cell.border = thin_border
+            # First 8 columns are "from Impact", last 3 are calculated
+            if col_idx <= 8:
+                cell.fill = header_fill
+            else:
+                cell.fill = calc_header_fill
+
+        # Data rows (starting row 3)
+        for row_idx, day in enumerate(daily_data, 3):
+            ws_daily.cell(row=row_idx, column=1, value=day["date_str"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=2, value=day["clicks"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=2).number_format = number_fmt
+            ws_daily.cell(row=row_idx, column=3, value=day["ios_actions"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=3).number_format = number_fmt
+            ws_daily.cell(row=row_idx, column=4, value=day["android_actions"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=4).number_format = number_fmt
+            ws_daily.cell(row=row_idx, column=5, value=day["revenue"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=5).number_format = currency_fmt
+            ws_daily.cell(row=row_idx, column=6, value=day["action_cost"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=6).number_format = currency_fmt
+            ws_daily.cell(row=row_idx, column=7, value=day["total_cost"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=7).number_format = currency_fmt
+            ws_daily.cell(row=row_idx, column=8, value=day["cpc"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=8).number_format = currency_fmt
+            ws_daily.cell(row=row_idx, column=9, value=day["total_actions"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=9).number_format = number_fmt
+            ws_daily.cell(row=row_idx, column=10, value=day["total_cpa"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=10).number_format = currency_fmt
+            ws_daily.cell(row=row_idx, column=11, value=day["total_cvr"]).border = thin_border
+            ws_daily.cell(row=row_idx, column=11).number_format = pct_fmt
+
+        # Auto-size daily columns
+        for col_idx in range(1, len(daily_headers) + 1):
+            max_length = len(str(ws_daily.cell(row=2, column=col_idx).value or ""))
+            for row_idx in range(3, 3 + len(daily_data)):
+                cell_value = ws_daily.cell(row=row_idx, column=col_idx).value
+                if cell_value is not None:
+                    max_length = max(max_length, len(str(cell_value)))
+            col_letter = get_column_letter(col_idx)
+            ws_daily.column_dimensions[col_letter].width = min(max_length + 4, 30)
+
+        # --- Dual-axis chart: Total Actions (left) & Total CPA (right) ---
+        num_days = len(daily_data)
+        data_start_row = 3
+        data_end_row = data_start_row + num_days - 1
+
+        # Primary chart: Total Actions (blue line, left axis)
+        chart1 = LineChart()
+        chart1.title = "Weekly Grant Performance \u2022 Impact"
+        chart1.style = 10
+        chart1.width = 22
+        chart1.height = 14
+        chart1.y_axis.title = "Actions - Accept Offer"
+        chart1.y_axis.numFmt = '#,##0'
+
+        actions_data = Reference(ws_daily, min_col=9, min_row=2, max_row=data_end_row)
+        dates = Reference(ws_daily, min_col=1, min_row=data_start_row, max_row=data_end_row)
+        chart1.add_data(actions_data, titles_from_data=True)
+        chart1.set_categories(dates)
+
+        actions_series = chart1.series[0]
+        actions_series.graphicalProperties.line.solidFill = "4472C4"
+        actions_series.graphicalProperties.line.width = 25000
+
+        # Secondary chart: Total CPA (red line, right axis)
+        chart2 = LineChart()
+        cpa_data = Reference(ws_daily, min_col=10, min_row=2, max_row=data_end_row)
+        chart2.add_data(cpa_data, titles_from_data=True)
+        chart2.y_axis.title = "CPA"
+        chart2.y_axis.numFmt = '$#,##0.00'
+        chart2.y_axis.axId = 200
+        chart2.y_axis.crosses = "min"
+
+        cpa_series = chart2.series[0]
+        cpa_series.graphicalProperties.line.solidFill = "C00000"
+        cpa_series.graphicalProperties.line.width = 25000
+
+        # Combine: CPA on secondary (right) axis
+        chart1.y_axis.crossAx = 100
+        chart2.y_axis.crossAx = 100
+        chart1 += chart2
+
+        chart1.x_axis.title = "Date"
+        chart1.x_axis.tickLblPos = "low"
+
+        # Place chart below the data table
+        chart_row = data_end_row + 3
+        ws_daily.add_chart(chart1, f"A{chart_row}")
+
+        print(f"   📊 Daily Performance tab added with {num_days} days and chart")
 
     # Save to temp file
     tmp = tempfile.NamedTemporaryFile(
@@ -1366,9 +1726,14 @@ def run_weekly_report():
     print(f"   Total CPA: {format_currency(current_metrics['cpa'])}")
     print(f"   Total CVR: {format_pct(current_metrics['cvr'])}")
 
+    # Build daily performance data
+    print("\n📊 Building daily performance data...")
+    daily_click_stats = fetch_daily_click_stats(current_start, current_end)
+    daily_data = build_daily_data(curr_ios, curr_android, daily_click_stats, current_start, current_end)
+
     # Generate Excel
     print("\n📊 Generating Excel file...")
-    excel_path = generate_excel(current_metrics, (current_start, current_end), previous_metrics)
+    excel_path = generate_excel(current_metrics, (current_start, current_end), previous_metrics, daily_data=daily_data)
 
     # Build and send Slack message
     print("\n📝 Building Slack message...")
@@ -1447,9 +1812,14 @@ def run_monthly_report():
     print(f"   Total Cost: {format_currency(current_metrics['total_cost'])}")
     print(f"   Total CPA: {format_currency(current_metrics['cpa'])}")
 
+    # Build daily performance data
+    print("\n📊 Building daily performance data...")
+    daily_click_stats = fetch_daily_click_stats(current_start, current_end)
+    daily_data = build_daily_data(curr_ios, curr_android, daily_click_stats, current_start, current_end)
+
     # Generate Excel
     print("\n📊 Generating Excel file...")
-    excel_path = generate_excel(current_metrics, (current_start, current_end), previous_metrics)
+    excel_path = generate_excel(current_metrics, (current_start, current_end), previous_metrics, daily_data=daily_data)
 
     # Build and send
     print("\n📝 Building Slack message...")
