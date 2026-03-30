@@ -145,7 +145,7 @@ def fetch_actions(start_date: str, end_date: str) -> list:
     """Fetch all actions for the Grant campaign within a date range."""
     actions = []
     page = 1
-    page_size = 2000
+    page_size = 5000
 
     while True:
         params = {
