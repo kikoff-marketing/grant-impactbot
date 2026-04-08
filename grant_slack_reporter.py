@@ -1,12 +1,12 @@
 """
 Grant Weekly/Monthly Performance Reporter → Slack
 
-Tracks Accept Offer actions split by iOS and Android, with manually calculated
+Tracks Accept Cash Advance actions split by iOS and Android, with manually calculated
 Total Actions, Total CPA, and Total CVR. Posts a formatted report to Slack
 and attaches an Excel file with per-partner data.
 
 Metrics tracked:
-- Total Actions (Accept Offer: iOS + Android)
+- Total Actions (Accept Cash Advance: iOS + Android)
 - Clicks
 - Total Cost (Action Cost)
 - Total CPA (Total Cost / Total Actions)
@@ -52,13 +52,13 @@ BASE_URL = f"https://api.impact.com/Advertisers/{ACCOUNT_SID}"
 
 # Action classification config
 # The Impact API returns ActionTrackerName (e.g., "iOS App", "Android App")
-# and EventCode (e.g., "AcceptOffer", "AddDebitCard") as SEPARATE fields.
-# We match on both to identify the Accept Offer events per platform.
+# and EventCode (e.g., "Purchase", "AddDebitCard") as SEPARATE fields.
+# We match on both to identify the Accept Cash Advance events per platform.
 #
 # Override these via env vars if the names differ in your account:
 IOS_TRACKER_NAME = os.getenv("GRANT_IOS_TRACKER_NAME", "ios")  # substring match in ActionTrackerName
 ANDROID_TRACKER_NAME = os.getenv("GRANT_ANDROID_TRACKER_NAME", "android")  # substring match
-ACCEPT_OFFER_EVENT_CODE = os.getenv("GRANT_ACCEPT_OFFER_EVENT_CODE", "acceptoffer")
+ACCEPT_CASH_ADVANCE_EVENT_CODE = os.getenv("GRANT_ACCEPT_CASH_ADVANCE_EVENT_CODE", "purchase")
 
 
 def validate_config():
@@ -200,7 +200,7 @@ def classify_action(action: dict) -> tuple:
 
 def fetch_all_actions(start_date: str, end_date: str) -> tuple:
     """
-    Fetch all actions for the Grant campaign and split into iOS and Android Accept Offer.
+    Fetch all actions for the Grant campaign and split into iOS and Android Accept Cash Advance.
     Returns (ios_actions, android_actions).
     """
     print(f"   📥 Fetching all Grant actions...")
@@ -231,8 +231,8 @@ def fetch_all_actions(start_date: str, end_date: str) -> tuple:
     for (platform, event_code), count in sorted(combo_counts.items(), key=lambda x: -x[1]):
         print(f"         {platform} / {event_code}: {count}")
 
-    # Filter to Accept Offer events only
-    accept_code = ACCEPT_OFFER_EVENT_CODE.lower().strip()
+    # Filter to Accept Cash Advance events only
+    accept_code = ACCEPT_CASH_ADVANCE_EVENT_CODE.lower().strip()
 
     ios_actions = []
     android_actions = []
@@ -240,7 +240,7 @@ def fetch_all_actions(start_date: str, end_date: str) -> tuple:
     for action in all_actions:
         platform, event_code = classify_action(action)
 
-        # If ACCEPT_OFFER_EVENT_CODE is set, filter by it
+        # If ACCEPT_CASH_ADVANCE_EVENT_CODE is set, filter by it
         # If not set, include ALL actions for each platform (user can refine later)
         if accept_code and accept_code not in event_code:
             continue
@@ -250,10 +250,10 @@ def fetch_all_actions(start_date: str, end_date: str) -> tuple:
         elif platform == "android":
             android_actions.append(action)
 
-    print(f"      📱 iOS Accept Offer: {len(ios_actions)}")
-    print(f"      🤖 Android Accept Offer: {len(android_actions)}")
+    print(f"      📱 iOS Accept Cash Advance: {len(ios_actions)}")
+    print(f"      🤖 Android Accept Cash Advance: {len(android_actions)}")
     if not accept_code:
-        print(f"      ⚠️  GRANT_ACCEPT_OFFER_EVENT_CODE not set — including ALL events per platform.")
+        print(f"      ⚠️  GRANT_ACCEPT_CASH_ADVANCE_EVENT_CODE not set — including ALL events per platform.")
         print(f"         Set this env var to the correct event code from the list above to filter.")
 
     return ios_actions, android_actions
@@ -433,7 +433,7 @@ def fetch_daily_stats(start_date: str, end_date: str) -> Dict[str, Dict]:
 
 def aggregate_actions_by_day(ios_actions: list, android_actions: list) -> Dict[str, Dict]:
     """
-    Group iOS/Android Accept Offer actions by date.
+    Group iOS/Android Accept Cash Advance actions by date.
     Returns {date_str: {"ios": count, "android": count, "cost": $, "revenue": $}}.
     """
     daily = {}
@@ -670,7 +670,7 @@ def process_metrics(
 
 
 def get_top_partners(metrics: Dict, n: int = 10) -> list:
-    """Get top N partners by total actions (Accept Offer)."""
+    """Get top N partners by total actions (Accept Cash Advance)."""
     partner_metrics = metrics.get("partner_metrics", {})
     sorted_partners = sorted(
         partner_metrics.items(),
@@ -878,10 +878,10 @@ def generate_excel(metrics: Dict, date_range: tuple, prev_metrics: Dict = None, 
 
     # Column headers
     impact_headers = [
-        "Partner", "Clicks", "Actions (All)", "Actions - Accept Offer (iOS)",
-        "Actions - Accept Offer (Android)", "Revenue", "Action Cost",
+        "Partner", "Clicks", "Actions (All)", "Actions - Accept Cash Advance (iOS)",
+        "Actions - Accept Cash Advance (Android)", "Revenue", "Action Cost",
         "CPA (Android)", "CPA (iOS)",
-        "CVR - Accept Offer (iOS)", "CVR - Accept Offer (Android)",
+        "CVR - Accept Cash Advance (iOS)", "CVR - Accept Cash Advance (Android)",
         "Total Cost", "CPC",
     ]
     calc_headers = [
@@ -986,7 +986,7 @@ def generate_excel(metrics: Dict, date_range: tuple, prev_metrics: Dict = None, 
             cell.border = thin_border
 
         summary_rows = [
-            ("Total Actions (Accept Offer)", metrics["total_actions"], prev_metrics["total_actions"]),
+            ("Total Actions (Accept Cash Advance)", metrics["total_actions"], prev_metrics["total_actions"]),
             ("  iOS Actions", metrics["ios_actions"], prev_metrics["ios_actions"]),
             ("  Android Actions", metrics["android_actions"], prev_metrics["android_actions"]),
             ("Clicks", metrics["clicks"], prev_metrics["clicks"]),
@@ -1033,8 +1033,8 @@ def generate_excel(metrics: Dict, date_range: tuple, prev_metrics: Dict = None, 
         # Column headers (row 2)
         daily_headers = [
             "Date", "Clicks",
-            "Actions - Accept Offer (iOS App)",
-            "Actions - Accept Offer (Android App)",
+            "Actions - Accept Cash Advance (iOS App)",
+            "Actions - Accept Cash Advance (Android App)",
             "Revenue", "Action Cost", "Total Cost", "CPC",
             "Total Actions", "Total CPA", "Total CVR",
         ]
@@ -1232,7 +1232,7 @@ def build_slack_message(
                 {
                     "type": "mrkdwn",
                     "text": (
-                        f"*Total Actions (Accept Offer)*\n"
+                        f"*Total Actions (Accept Cash Advance)*\n"
                         f"*{format_number(current['total_actions'])}*\n"
                         f"vs {format_number(changes['total_actions']['previous'])} prev\n"
                         f"{format_trend(changes['total_actions'])} {comparison_label}"
@@ -1331,7 +1331,7 @@ def build_slack_message(
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": f"*Actions (Accept Offer) Movers:*\n{format_partner_movers(partner_drivers['actions'], 'actions')}"
+                "text": f"*Actions (Accept Cash Advance) Movers:*\n{format_partner_movers(partner_drivers['actions'], 'actions')}"
             }
         },
         {
@@ -1361,7 +1361,7 @@ def build_slack_message(
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": f"🆕 *New Top 10 Partner(s):* {partner_list}\n_First time in top 10 for Accept Offer in past {weeks_label}_"
+                "text": f"🆕 *New Top 10 Partner(s):* {partner_list}\n_First time in top 10 for Accept Cash Advance in past {weeks_label}_"
             }
         })
 
